@@ -1,0 +1,589 @@
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import argparse
+import pandas as pd
+from typing import List, Tuple, Optional, Union
+from datetime import datetime
+import torch
+import torch.optim as optim
+import torch.nn as nn
+from tqdm import trange
+from torch.utils.data import DataLoader, TensorDataset
+
+import importlib
+import survival_local as survival_local
+importlib.reload(survival_local)
+
+
+from survival_local.survival import reformat_survival, encode_survival
+from survival_local.loss import mtlr_nll
+from survival_local.torchmtlr.model import mtlr_neg_log_likelihood, mtlr_risk, mtlr_survival
+from survival_local.torchmtlr.utils import make_time_bins, encode_mtlr_format, reset_parameters, encode_survival
+from torch.optim import Adam
+from einops import rearrange
+
+class dotdict(dict):
+    """dot.notation access to dictionary attributes"""
+    __getattr__ = dict.get
+    __setattr__ = dict.__setitem__
+    __delattr__ = dict.__delitem__
+
+Numeric = Union[float, int, bool]
+NumericArrayLike = Union[List[Numeric], Tuple[Numeric], np.ndarray, pd.Series, pd.DataFrame, torch.Tensor]
+
+def pack_sequence(seq):
+    return rearrange(seq, "n event time -> n (event time)")
+
+
+def unpack_sequence(seq, num_events):
+    return rearrange(seq, "n (event time) -> n event time", event=num_events, n=seq.size(0))
+
+def make_optimizer(opt_cls, model, **kwargs):
+    """Creates a PyTorch optimizer for MTLR training."""
+    params_dict = dict(model.named_parameters())
+    weights = [v for k, v in params_dict.items() if "mtlr" not in k and "bias" not in k]
+    biases = [v for k, v in params_dict.items() if "bias" in k]
+    mtlr_weights = [v for k, v in params_dict.items() if "mtlr_weight" in k]
+    # Don't use weight decay on the biases and MTLR parameters, which have
+    # their own separate L2 regularization
+    optimizer = opt_cls([
+        {"params": weights},
+        {"params": biases, "weight_decay": 0.},
+        {"params": mtlr_weights, "weight_decay": 0.},
+    ], **kwargs)
+    return optimizer
+
+class deep_mtlr(nn.Module):
+    def __init__(self, in_features: int, num_time_bins: int, config: argparse.Namespace):
+        """Initialises the module.
+
+        Parameters
+        ----------
+        in_features
+            Number of input features.
+        num_time_bins
+            The number of bins to divide the time axis into.
+        """
+        super().__init__()
+        if num_time_bins < 1:
+            raise ValueError("The number of time bins must be at least 1")
+        if in_features < 1:
+            raise ValueError("The number of input features must be at least 1")
+        self.config = config
+        self.in_features = in_features
+        n_hidden = 100
+        self.hidden = nn.Sequential(
+            nn.Linear(in_features, n_hidden),
+            nn.ReLU(),
+        )        
+        
+        self.num_time_bins = num_time_bins + 1  # + extra time bin [max_time, inf)
+
+        # self.mtlr_weight = nn.Parameter(torch.Tensor(self.in_features,
+        #                                              self.num_time_bins - 1))
+        self.mtlr_weight = nn.Parameter(torch.Tensor(100,
+                                                     self.num_time_bins - 1))        
+        self.mtlr_bias = nn.Parameter(torch.Tensor(self.num_time_bins - 1))
+
+        # `G` is the coding matrix from [2]_ used for fast summation.
+        # When registered as buffer, it will be automatically
+        # moved to the correct device and stored in saved
+        # model state.
+        self.register_buffer(
+            "G",
+            torch.tril(
+                torch.ones(self.num_time_bins - 1,
+                           self.num_time_bins,
+                           requires_grad=True)))
+        self.reset_parameters()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.hidden(x)
+        out = torch.matmul(x, self.mtlr_weight) + self.mtlr_bias
+        return torch.matmul(out, self.G)
+
+    def reset_parameters(self):
+        """Resets the model parameters."""
+        nn.init.xavier_normal_(self.mtlr_weight)
+        nn.init.constant_(self.mtlr_bias, 0.)
+
+    def __repr__(self):
+        return (f"{self.__class__.__name__}(in_features={self.in_features},"
+                f" num_time_bins={self.num_time_bins})")
+
+    def get_name(self):
+        return self._get_name()
+
+class mtlr(nn.Module):
+    def __init__(self, in_features: int, num_time_bins: int, config: argparse.Namespace):
+        """Initialises the module.
+
+        Parameters
+        ----------
+        in_features
+            Number of input features.
+        num_time_bins
+            The number of bins to divide the time axis into.
+        """
+        super().__init__()
+        if num_time_bins < 1:
+            raise ValueError("The number of time bins must be at least 1")
+        if in_features < 1:
+            raise ValueError("The number of input features must be at least 1")
+        self.config = config
+        self.in_features = in_features
+        self.num_time_bins = num_time_bins + 1  # + extra time bin [max_time, inf)
+
+        self.mtlr_weight = nn.Parameter(torch.Tensor(self.in_features,
+                                                     self.num_time_bins - 1))
+        self.mtlr_bias = nn.Parameter(torch.Tensor(self.num_time_bins - 1))
+
+        # `G` is the coding matrix from [2]_ used for fast summation.
+        # When registered as buffer, it will be automatically
+        # moved to the correct device and stored in saved
+        # model state.
+        self.register_buffer(
+            "G",
+            torch.tril(
+                torch.ones(self.num_time_bins - 1,
+                           self.num_time_bins,
+                           requires_grad=True)))
+        self.reset_parameters()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = torch.matmul(x, self.mtlr_weight) + self.mtlr_bias
+        return torch.matmul(out, self.G)
+
+    def reset_parameters(self):
+        """Resets the model parameters."""
+        nn.init.xavier_normal_(self.mtlr_weight)
+        nn.init.constant_(self.mtlr_bias, 0.)
+
+    def __repr__(self):
+        return (f"{self.__class__.__name__}(in_features={self.in_features},"
+                f" num_time_bins={self.num_time_bins})")
+
+    def get_name(self):
+        return self._get_name()
+
+class deep_mtlr_me(nn.Module):
+    """Multi-task logistic regression for individualised survival prediction.
+
+    The MTLR time-logits are computed as:
+    `z = sum_k x^T w_k + b_k`,
+    where `w_k` and `b_k` are learnable weights and biases for each time
+    interval.
+
+    Note that a slightly more efficient reformulation is used here, first
+    proposed in [2]_.
+
+    References
+    ----------
+    ..[1] C.-N. Yu et al., ‘Learning patient-specific cancer survival
+    distributions as a sequence of dependent regressors’, in Advances in neural
+    information processing systems 24, 2011, pp. 1845–1853.
+    ..[2] P. Jin, ‘Using Survival Prediction Techniques to Learn
+    Consumer-Specific Reservation Price Distributions’, Master's thesis,
+    University of Alberta, Edmonton, AB, 2015.
+    """
+
+    def __init__(self,
+                 in_features: int,
+                 num_time_bins_list: list,
+                 config: argparse.Namespace,
+                 num_events: int = 1,
+                 dtype=torch.float64
+                ):
+        """Initialises the module.
+
+        Parameters
+        ----------
+        in_features
+            Number of input features.
+        num_time_bins
+            The number of bins to divide the time axis into.
+        """
+        super().__init__()
+        self.in_features = in_features
+        self.num_time_bins_list = num_time_bins_list
+        self.num_events = num_events
+        self.config = config
+        self.mtlr_weight_list = nn.ParameterList() #[] # weight)
+        self.mtlr_bias_list = nn.ParameterList() #[] # bias)
+        self.G_list = nn.ParameterList()
+
+        n_hidden = 100
+        self.hidden = nn.Sequential(
+            nn.Linear(self.in_features, n_hidden),
+            nn.ReLU(),
+        )        
+        
+        for i, num_time_bins in enumerate(self.num_time_bins_list):
+            weight = torch.zeros(n_hidden,
+                                 num_time_bins-1,
+                                 dtype=dtype)
+            bias = torch.zeros(num_time_bins-1, dtype=dtype)
+            G = torch.tril(torch.ones(num_time_bins - 1,
+                                      num_time_bins,
+                                      requires_grad=True))
+            self.mtlr_weight_list.append(nn.Parameter(weight, requires_grad=True))
+            self.mtlr_bias_list.append(nn.Parameter(bias, requires_grad=True))            
+            self.G_list.append(nn.Parameter(G, requires_grad=True))
+            # print ('G', G)
+        # `G` is the coding matrix from [2]_ used for fast summation.
+        # When registered as buffer, it will be automatically
+        # moved to the correct device and stored in saved
+        # model state.
+        self.reset_parameters()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Performs a forward pass on a batch of examples.
+
+        Parameters
+        ----------
+        x : torch.Tensor, shape (num_samples, num_features)
+            The input data.
+
+        Returns
+        -------
+        torch.Tensor, shape (num_samples, num_time_bins)
+            The predicted time logits.
+        """
+        results = []
+        x = self.hidden(x)
+        for i, num_time_bins in enumerate(self.num_time_bins_list):        
+            out = torch.matmul(x, self.mtlr_weight_list[i]) + self.mtlr_bias_list[i]
+            # (n (event time)) -> (n event time)
+            out = unpack_sequence(out, 1)
+            # (n event time) -> (n (event time))
+            # print ('out:', out)
+            out = pack_sequence(torch.matmul(out, self.G_list[i]))
+            results.append(out)
+        # print ('results:', results)
+        return results #torch.cat(results)
+
+    def reset_parameters(self):
+        """Resets the model parameters."""
+        for weight in self.mtlr_weight_list:
+            nn.init.xavier_normal_(weight)
+        for bias in self.mtlr_bias_list:
+            nn.init.constant_(bias, 0.)
+            
+    def __repr__(self):
+        return (f"{self.__class__.__name__}(in_features={self.in_features},"
+                f" num_time_bins={self.num_time_bins_list})")
+
+    def get_name(self):
+        return self._get_name()    
+    
+class mtlr_me(nn.Module):
+    """Multi-task logistic regression for individualised survival prediction.
+
+    The MTLR time-logits are computed as:
+    `z = sum_k x^T w_k + b_k`,
+    where `w_k` and `b_k` are learnable weights and biases for each time
+    interval.
+
+    Note that a slightly more efficient reformulation is used here, first
+    proposed in [2]_.
+
+    References
+    ----------
+    ..[1] C.-N. Yu et al., ‘Learning patient-specific cancer survival
+    distributions as a sequence of dependent regressors’, in Advances in neural
+    information processing systems 24, 2011, pp. 1845–1853.
+    ..[2] P. Jin, ‘Using Survival Prediction Techniques to Learn
+    Consumer-Specific Reservation Price Distributions’, Master's thesis,
+    University of Alberta, Edmonton, AB, 2015.
+    """
+
+    def __init__(self,
+                 in_features: int,
+                 num_time_bins_list: list,
+                 config: argparse.Namespace,
+                 num_events: int = 1,
+                 dtype=torch.float64
+                ):
+        """Initialises the module.
+
+        Parameters
+        ----------
+        in_features
+            Number of input features.
+        num_time_bins
+            The number of bins to divide the time axis into.
+        """
+        super().__init__()
+        self.in_features = in_features
+        self.num_time_bins_list = num_time_bins_list
+        self.num_events = num_events
+        self.config = config
+        self.mtlr_weight_list = nn.ParameterList() #[] # weight)
+        self.mtlr_bias_list = nn.ParameterList() #[] # bias)
+        self.G_list = nn.ParameterList()
+
+        for i, num_time_bins in enumerate(self.num_time_bins_list):
+            weight = torch.zeros(self.in_features,
+                                 num_time_bins-1,
+                                 dtype=dtype)
+            bias = torch.zeros(num_time_bins-1, dtype=dtype)
+            G = torch.tril(torch.ones(num_time_bins - 1,
+                                      num_time_bins,
+                                      requires_grad=True))
+            self.mtlr_weight_list.append(nn.Parameter(weight, requires_grad=True))
+            self.mtlr_bias_list.append(nn.Parameter(bias, requires_grad=True))            
+            self.G_list.append(nn.Parameter(G, requires_grad=True))
+            # print ('G', G)
+        # `G` is the coding matrix from [2]_ used for fast summation.
+        # When registered as buffer, it will be automatically
+        # moved to the correct device and stored in saved
+        # model state.
+        self.reset_parameters()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Performs a forward pass on a batch of examples.
+
+        Parameters
+        ----------
+        x : torch.Tensor, shape (num_samples, num_features)
+            The input data.
+
+        Returns
+        -------
+        torch.Tensor, shape (num_samples, num_time_bins)
+            The predicted time logits.
+        """
+        results = []
+        for i, num_time_bins in enumerate(self.num_time_bins_list):        
+            out = torch.matmul(x, self.mtlr_weight_list[i]) + self.mtlr_bias_list[i]
+            # (n (event time)) -> (n event time)
+            out = unpack_sequence(out, 1)
+            # (n event time) -> (n (event time))
+            # print ('out:', out)
+            out = pack_sequence(torch.matmul(out, self.G_list[i]))
+            results.append(out)
+        # print ('results:', results)
+        return results #torch.cat(results)
+
+    def reset_parameters(self):
+        """Resets the model parameters."""
+        for weight in self.mtlr_weight_list:
+            nn.init.xavier_normal_(weight)
+        for bias in self.mtlr_bias_list:
+            nn.init.constant_(bias, 0.)
+            
+    def __repr__(self):
+        return (f"{self.__class__.__name__}(in_features={self.in_features},"
+                f" num_time_bins={self.num_time_bins_list})")
+
+    def get_name(self):
+        return self._get_name()    
+    
+def mtlr_survival(
+        logits: torch.Tensor,
+        with_sample: bool = True
+) -> torch.Tensor:
+    # TODO: do not reallocate G in every call
+    if with_sample:
+        assert logits.dim() == 3, "The logits should have dimension with with size (n_samples, n_data, n_bins)"
+        G = torch.tril(torch.ones(logits.shape[2], logits.shape[2])).to(logits.device)
+        density = torch.softmax(logits, dim=2)
+        G_with_samples = G.expand(density.shape[0], -1, -1)
+
+        # b: n_samples; i: n_data; j: n_bin; k: n_bin
+        return torch.einsum('bij,bjk->bik', density, G_with_samples)
+    else:   # no sampling
+        assert logits.dim() == 2, "The logits should have dimension with with size (n_data, n_bins)"
+        G = torch.tril(torch.ones(logits.shape[1], logits.shape[1])).to(logits.device)
+        density = torch.softmax(logits, dim=1)
+        return torch.matmul(density, G)
+
+def make_mtlr_prediction(
+        model: mtlr,
+        x: torch.Tensor,
+        time_bins: NumericArrayLike,
+        config: argparse.Namespace
+):
+    model.eval()
+    start_time = datetime.now()
+    with torch.no_grad():
+        pred = model.forward(x)
+        end_time = datetime.now()
+        inference_time = end_time - start_time
+        survival_curves = mtlr_survival(pred, with_sample=False)
+    
+    time_bins = torch.cat([torch.tensor([0], device=survival_curves.device), time_bins], dim=0).to(survival_curves.device)
+    return survival_curves, time_bins, survival_curves.unsqueeze(0).repeat(config.n_samples_test, 1, 1)
+
+def train_mtlr_model(
+        model: nn.Module,
+        data_train: pd.DataFrame,
+        data_val: pd.DataFrame,
+        time_bins: NumericArrayLike,
+        config: dotdict,
+        random_state: int,
+        dtype: torch.dtype,
+        reset_model: bool = True,
+        device: torch.device = torch.device("cuda")
+) -> nn.Module:
+    if config.verbose:
+        print(f"Training {model.get_name()}: reset mode is {reset_model}, number of epochs is {config.num_epochs}, "
+              f"learning rate is {config.lr}, C1 is {config.c1}, "
+              f"batch size is {config.batch_size}, device is {device}.")
+    train_size = data_train.shape[0]
+    val_size = data_val.shape[0]
+    optimizer = optim.Adam(model.parameters(), lr=config.lr)
+
+    if reset_model:
+        model.reset_parameters()
+
+    model = model.to(device)
+    model.train()
+    best_val_nll = np.inf
+    best_ep = -1
+
+    pbar = trange(config.num_epochs, disable=not config.verbose)
+
+    start_time = datetime.now()
+    
+    x, y = reformat_survival(data_train, time_bins, dtype)
+    x_val, y_val = reformat_survival(data_val, time_bins, dtype)
+    x_val, y_val = x_val.to(device), y_val.to(device)
+    
+    train_loader = DataLoader(TensorDataset(x, y), batch_size=config.batch_size, shuffle=True)
+    for i in pbar:
+        nll_loss = 0
+        for xi, yi in train_loader:
+            xi, yi = xi.to(device), yi.to(device)
+            optimizer.zero_grad()
+            y_pred = model.forward(xi)
+            # print ('y_pred:', y_pred.shape)
+            # print ('yi:', yi.shape)
+            
+            loss = mtlr_nll(y_pred, yi, model, C1=config.c1, average=False)
+
+            loss.backward()
+            optimizer.step()
+
+            nll_loss += (loss / train_size).item()
+        logits_outputs = model.forward(x_val)
+        eval_nll = mtlr_nll(logits_outputs, y_val, model, C1=0, average=True)
+        pbar.set_description(f"[epoch {i + 1: 4}/{config.num_epochs}]")
+        pbar.set_postfix_str(f"nll-loss = {nll_loss:.4f}; "
+                                f"Validation nll = {eval_nll.item():.4f};")
+        if config.early_stop:
+            if best_val_nll > eval_nll:
+                best_val_nll = eval_nll
+                best_ep = i
+            if (i - best_ep) > config.patience:
+                break
+    end_time = datetime.now()
+    training_time = end_time - start_time
+    # model.eval()
+    return model
+
+def train_mtlr_cr(x_train, y_train, x_valid, y_valid, model, time_bins,
+                  num_epochs=1000, lr=.01, weight_decay=0., C1=1., batch_size=32,
+                  verbose=True, device="cpu", early_stop=True, patience=10):
+    optimizer = make_optimizer(Adam, model, lr=lr, weight_decay=weight_decay)
+    reset_parameters(model)
+    model = model.to(device)
+    model.train()
+    train_loader = DataLoader(TensorDataset(x_train, y_train), batch_size=batch_size, shuffle=True)
+    valid_loader = DataLoader(TensorDataset(x_valid, y_valid), batch_size=batch_size, shuffle=False)
+    
+    best_val_nll = np.inf
+    best_ep = -1
+    
+    pbar =  trange(num_epochs, disable=not verbose)
+    for i in pbar:
+        for xi, yi in train_loader:
+            xi, yi = xi.to(device), yi.to(device)
+            y_pred = model(xi)
+            loss = mtlr_neg_log_likelihood(y_pred, yi, model, C1, average=True)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            
+        logits_outputs = model.forward(x_valid.to(device))
+        eval_nll = mtlr_neg_log_likelihood(logits_outputs, y_valid.to(device), model, C1, average=True)
+        
+        pbar.set_description(f"[epoch {i+1: 4}/{num_epochs}]")
+        pbar.set_postfix_str(f"loss = {loss.item():.4f}")
+        
+        if early_stop:
+            if best_val_nll > eval_nll:
+                best_val_nll = eval_nll
+                best_ep = i
+            if (i - best_ep) > patience:
+                break
+        
+    model.eval()
+    return model
+
+def train_mtlr_me_model(
+        model: nn.Module,
+        train_dict: dict,
+        valid_dict: dict,
+        config: dotdict,
+        random_state: int,
+        time_bin_list: NumericArrayLike,    
+        dtype: torch.dtype,
+        reset_model: bool = True,
+        device: torch.device = torch.device("cuda")
+) -> nn.Module:
+    if config.verbose:
+        print(f"Training {model.get_name()}: reset mode is {reset_model}, number of epochs is {config.num_epochs}, "
+              f"learning rate is {config.lr}, C1 is {config.c1}, "
+              f"batch size is {config.batch_size}, device is {device}.")
+    train_size = train_dict['X'].shape[0]
+    val_size = valid_dict['X'].shape[0]
+    optimizer = optim.Adam(model.parameters(), lr=config.lr)
+
+    if reset_model:
+        model.reset_parameters()
+
+    model = model.to(device)
+    model.train()
+    best_val_nll = np.inf
+    best_ep = -1
+
+    pbar = trange(config.num_epochs, disable=not config.verbose)
+
+    start_time = datetime.now()
+    train_loader = DataLoader(TensorDataset(train_dict['X'], train_dict['T'], train_dict['E']), batch_size=config.batch_size, shuffle=True)
+    for i in pbar:
+        nll_loss = 0
+        for xi, ti, ei in train_loader:
+            xi, ti, ei = xi.to(device), ti.to(device), ei.to(device)
+            optimizer.zero_grad()
+            y_pred = model.forward(xi)
+            loss = 0
+            for k in range(model.num_events):
+                yi = encode_survival(ti[:, k].cpu(), ei[:, k].cpu(), time_bin_list[k]).to(device)
+                loss += mtlr_nll(y_pred[k], yi, model, C1=config.c1, average=False)
+
+            loss.backward()
+            optimizer.step()
+
+            nll_loss += (loss / train_size).item()
+        logits_outputs = model.forward(valid_dict['X'].to(device))
+        eval_nll = 0
+        for k in range(model.num_events):
+            y_val = encode_survival(valid_dict['T'][:, k].cpu(), valid_dict['E'][:, k].cpu(), time_bin_list[k]).to(device)
+            eval_nll += mtlr_nll(logits_outputs[k], y_val, model, C1=0, average=True)
+        pbar.set_description(f"[epoch {i + 1: 4}/{config.num_epochs}]")
+        pbar.set_postfix_str(f"nll-loss = {nll_loss:.4f}; "
+                                f"Validation nll = {eval_nll.item():.4f};")
+        if config.early_stop:
+            if best_val_nll > eval_nll:
+                best_val_nll = eval_nll
+                best_ep = i
+            if (i - best_ep) > config.patience:
+                break
+    end_time = datetime.now()
+    training_time = end_time - start_time
+    # model.eval()
+    return model
