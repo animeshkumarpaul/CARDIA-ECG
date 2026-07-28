@@ -1,0 +1,48 @@
+
+{
+  "architectures": [
+    "ResNetForSurvival_pretrained"
+  ],
+  "problem_type": "regression",
+  "num_labels": 4096,
+  "depths": [
+    1,
+    1,
+    1,
+    1,
+    1
+  ],
+  "drop_path_rate": 0.15,
+  "layer_type": "basic",
+  "hidden_act": "relu",
+  "hidden_sizes": [
+    64, 
+    128, 
+    196, 
+    256,
+    320
+  ],
+  "image_size": 4096,
+  "initializer_range": 0.02,
+  "layer_norm_eps": 1e-6,
+  "model_type": "resnet",
+  "num_channels": 12,
+  "num_stages": 5,
+  "out_features":  [
+    "stage5"
+  ],
+  "out_indices": [
+    5
+  ],
+  "patch_size": 17,
+  "stage_names": [
+    "stem",
+    "stage1",
+    "stage2",
+    "stage3",
+    "stage4",
+    "stage5"
+  ],
+  "torch_dtype": "float32",
+  "transformers_version": "4.27.0.dev0"
+}
